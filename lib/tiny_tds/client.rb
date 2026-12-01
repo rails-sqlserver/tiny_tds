@@ -44,6 +44,13 @@ module TinyTds
       opts[:username] = parse_username(opts)
       @query_options = self.class.default_query_options.dup
       opts[:password] = opts[:password].to_s if opts[:password] && opts[:password].to_s.strip != ""
+      if opts[:access_token]
+        # Microsoft Entra ID federated authentication needs TDS 7.4 and no SQL credentials.
+        opts[:access_token] = opts[:access_token].respond_to?(:call) ? opts[:access_token].call.to_s : opts[:access_token].to_s
+        opts[:tds_version] ||= "7.4"
+        opts.delete(:username)
+        opts.delete(:password)
+      end
       opts[:appname] ||= "TinyTds"
       opts[:tds_version] = tds_versions_setter(opts)
       opts[:use_utf16] = opts[:use_utf16].nil? || ["true", "1", "yes"].include?(opts[:use_utf16].to_s)

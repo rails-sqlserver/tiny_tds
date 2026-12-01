@@ -1,5 +1,7 @@
 ## (unreleased)
 
+* Add `:access_token` option for Microsoft Entra ID token login (Azure SQL, Synapse, Fabric). Requires FreeTDS with `DBSETLACCESSTOKEN`.
+
 ## 3.4.1
 
 * Register the C globals that hold Ruby classes and modules with the GC, so raising `TinyTds::Error` after GC compaction no longer crashes with a segmentation fault. Fixes #608.

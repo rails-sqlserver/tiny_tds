@@ -113,6 +113,7 @@ Creating a new client takes a hash of options. For valid iconv encoding options,
 * :encoding - Any valid iconv value like CP1251 or ISO-8859-1. Default UTF-8.
 * :azure - Pass true to signal that you are connecting to azure.
 * :contained - Pass true to signal that you are connecting with a contained database user.
+* :access_token - A Microsoft Entra ID access token (a String, or a Proc/lambda called at connect time) for token-based login to Azure SQL, Azure Synapse or Microsoft Fabric. Requires FreeTDS with `DBSETLACCESSTOKEN`. See "Using TinyTDS with Azure".
 * :use_utf16 - Instead of using UCS-2 for database wide character encoding use UTF-16. Newer Windows versions use this encoding instead of UCS-2. Default true.
 * :message_handler - Pass in a `call`-able object such as a `Proc` or a method to receive info messages from the database. It should have a single parameter, which will be a `TinyTds::Error` object representing the message. For example:
 
@@ -347,6 +348,21 @@ TinyTDS is fully tested with the Azure platform. You must set the `azure: true` 
 **IMPORTANT**: Do not use `username@server.database.windows.net` for the username connection option! You must use the shorter `username@server` instead!
 
 Also, please read the [Azure SQL Database General Guidelines and Limitations](https://msdn.microsoft.com/en-us/library/ee336245.aspx) MSDN article to understand the differences. Specifically, the connection constraints section!
+
+### Microsoft Entra ID access tokens
+
+Azure SQL, Azure Synapse and Microsoft Fabric accept Microsoft Entra ID (formerly Azure AD) access tokens, and Fabric Warehouse accepts nothing else. Pass the token with `:access_token` and no `:username` or `:password`. Get the token for the `https://database.windows.net/.default` scope from your identity library: a managed identity, a workload identity or a service principal. Use a lambda so each new connection gets a fresh token:
+
+```ruby
+client = TinyTds::Client.new(
+  host: "xxxx.datawarehouse.fabric.microsoft.com",
+  database: "my_warehouse",
+  azure: true,
+  access_token: -> { MyTokenProvider.token_for("https://database.windows.net/.default") }
+)
+```
+
+This needs TDS 7.4, which `:access_token` selects unless you set `:tds_version`. FreeTDS must support federated authentication (`DBSETLACCESSTOKEN`); without it, connecting raises a `TinyTds::Error`.
 
 ## Connection Settings
 

@@ -3,7 +3,7 @@
 
 VALUE cTinyTdsClient;
 extern VALUE mTinyTds, cTinyTdsError;
-static ID sym_username, sym_password, sym_dataserver, sym_database, sym_appname, sym_tds_version, sym_login_timeout, sym_timeout, sym_encoding, sym_azure, sym_contained, sym_use_utf16, sym_message_handler;
+static ID sym_username, sym_password, sym_access_token, sym_dataserver, sym_database, sym_appname, sym_tds_version, sym_login_timeout, sym_timeout, sym_encoding, sym_azure, sym_contained, sym_use_utf16, sym_message_handler;
 static ID intern_source_eql, intern_severity_eql, intern_db_error_number_eql, intern_os_error_number_eql;
 static ID intern_new, intern_dup, intern_transpose_iconv_encoding, intern_local_offset, intern_gsub, intern_call;
 VALUE opt_escape_regex, opt_escape_dblquote;
@@ -418,11 +418,12 @@ static VALUE rb_tinytds_identity_sql(VALUE self)
 static VALUE rb_tinytds_connect(VALUE self, VALUE opts)
 {
   /* Parsing options hash to local vars. */
-  VALUE user, pass, dataserver, database, app, version, ltimeout, timeout, charset, azure, contained, use_utf16;
+  VALUE user, pass, access_token, dataserver, database, app, version, ltimeout, timeout, charset, azure, contained, use_utf16;
   GET_CLIENT_WRAPPER(self);
 
   user = rb_hash_aref(opts, sym_username);
   pass = rb_hash_aref(opts, sym_password);
+  access_token = rb_hash_aref(opts, sym_access_token);
   dataserver = rb_hash_aref(opts, sym_dataserver);
   database = rb_hash_aref(opts, sym_database);
   app = rb_hash_aref(opts, sym_appname);
@@ -455,6 +456,14 @@ static VALUE rb_tinytds_connect(VALUE self, VALUE opts)
 
   if (!NIL_P(pass)) {
     dbsetlpwd(cwrap->login, StringValueCStr(pass));
+  }
+
+  if (!NIL_P(access_token)) {
+    #ifdef DBSETLACCESSTOKEN
+    DBSETLACCESSTOKEN(cwrap->login, StringValueCStr(access_token));
+    #else
+    rb_raise(cTinyTdsError, "TinyTds: :access_token requires FreeTDS with DBSETLACCESSTOKEN (Microsoft Entra ID federated authentication)");
+    #endif
   }
 
   if (!NIL_P(app)) {
@@ -561,6 +570,7 @@ void init_tinytds_client()
   /* Symbols For Connect */
   sym_username = ID2SYM(rb_intern("username"));
   sym_password = ID2SYM(rb_intern("password"));
+  sym_access_token = ID2SYM(rb_intern("access_token"));
   sym_dataserver = ID2SYM(rb_intern("dataserver"));
   sym_database = ID2SYM(rb_intern("database"));
   sym_appname = ID2SYM(rb_intern("appname"));

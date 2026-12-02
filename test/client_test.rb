@@ -77,6 +77,19 @@ class ClientTest < TinyTds::TestCase
       assert_raises(ArgumentError) { TinyTds::Client.new username: nil }
     end
 
+    it "logs in with an :access_token proc instead of the SQL credentials" do
+      calls = 0
+      token = lambda {
+        calls += 1
+        "not-a-valid-token"
+      }
+      options = connection_options login_timeout: 2, access_token: token
+      # The test server can't validate an Entra ID token, and stock FreeTDS lacks DBSETLACCESSTOKEN: both raise TinyTds::Error.
+      assert_raises(TinyTds::Error) { new_connection(options) }
+      assert_equal 1, calls
+      assert_new_connections_work
+    end
+
     it "raises TinyTds exception with undefined :dataserver" do
       options = connection_options login_timeout: 1, dataserver: "DOESNOTEXIST"
       action = lambda { new_connection(options) }

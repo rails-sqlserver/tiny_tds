@@ -2,6 +2,7 @@
 
 * Raise a login error after `dbopen` returns, not from inside FreeTDS. A failed connection attempt no longer leaks the half-open connection (70 KB to 150 KB of native memory each time). Close the connection before the error when the server negotiates a TDS version older than 7.3.
 * Free the errors that a non-blocking call collects before the extension raises them. Each SQL Server error no longer leaks about 4 KB of native memory.
+* Use freetds v1.6, libiconv 1.19.1 and OpenSSL v4.1.1 for Windows and Linux builds.
 
 ## 3.4.1
 

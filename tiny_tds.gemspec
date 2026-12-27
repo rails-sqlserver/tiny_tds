@@ -22,11 +22,12 @@ Gem::Specification.new do |s|
   s.add_development_dependency "mini_portile2", "~> 2.8.0"
   s.add_development_dependency "rake", "~> 13.2.0"
   s.add_development_dependency "rake-compiler", "~> 1.2"
-  s.add_development_dependency "rake-compiler-dock", "~> 1.11.0"
+  s.add_development_dependency "rake-compiler-dock", "~> 1.13.0"
   s.add_development_dependency "minitest", "~> 5.25"
   s.add_development_dependency "minitest-reporters", "~> 1.6.1"
   s.add_development_dependency "connection_pool", "~> 2.2.0"
   s.add_development_dependency "toxiproxy", "~> 2.0.0"
+  s.add_development_dependency "tsort", "~> 0.2.0"
   s.add_development_dependency "standard", "~> 1.31.0"
   # ostruct can be dropped when updating to Rubocop 1.65+
   s.add_development_dependency "ostruct"

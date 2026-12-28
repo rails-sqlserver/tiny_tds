@@ -89,17 +89,55 @@ VALUE rb_tinytds_new_result_obj(tinytds_client_wrapper *cwrap)
 
 // No GVL Helpers
 
-#define NOGVL_DBCALL(_dbfunction, _client) ( \
-  (RETCODE)(intptr_t)rb_thread_call_without_gvl( \
-    (void *(*)(void *))_dbfunction, _client, \
-    (rb_unblock_function_t*)dbcancel_ubf, _client ) \
-)
+typedef struct {
+  RETCODE (*dbfunction)(DBPROCESS *);
+  DBPROCESS *client;
+  RETCODE retcode;
+} nogvl_dbcall_args;
 
-static void dbcancel_ubf(DBPROCESS *client)
+static void *nogvl_dbcall_run(void *ptr)
 {
+  nogvl_dbcall_args *args = (nogvl_dbcall_args *)ptr;
+  GET_CLIENT_USERDATA(args->client);
+
+  userdata->interruptible = 1;
+  args->retcode = args->dbfunction(args->client);
+  userdata->interruptible = 0;
+  return ptr;
+}
+
+/*
+Do not pass dbcancel as the unblock function. Ruby calls it on another thread, but a
+DBPROCESS is not thread-safe, and Ruby calls it for every interrupt, also for one that
+raises nothing. RUBY_UBF_IO only wakes the waiting thread. FreeTDS then asks
+check_interrupt(), which cancels the command batch if the interrupt raises.
+*/
+static RETCODE nogvl_dbcall(RETCODE (*dbfunction)(DBPROCESS *), DBPROCESS *client)
+{
+  nogvl_dbcall_args args = { .dbfunction = dbfunction, .client = client, .retcode = FAIL };
+  void *called = NULL;
   GET_CLIENT_USERDATA(client);
-  dbcancel(client);
-  userdata->dbcancel_sent = 1;
+
+  // Returns NULL without a call while an interrupt is pending.
+  while (!called && !userdata->interrupt_state) {
+    called = rb_thread_call_without_gvl2(nogvl_dbcall_run, &args, RUBY_UBF_IO, NULL);
+
+    // Also after the call: the interrupt may have come after FreeTDS asked for the last time.
+    if (!userdata->interrupt_state) {
+      tinytds_run_ruby_interrupts(userdata);
+    }
+  }
+
+  // Do not leave results pending.
+  if (userdata->interrupt_state) {
+    if (!dbdead(client)) {
+      dbcancel(client);
+    }
+
+    userdata->dbcancel_sent = 1;
+  }
+
+  return args.retcode;
 }
 
 static void nogvl_setup(DBPROCESS *client)
@@ -136,6 +174,14 @@ static void nogvl_cleanup(DBPROCESS *client)
   userdata->nonblocking_errors_length = 0;
   userdata->nonblocking_errors_size = 0;
 
+  // Raise the interrupt that canceled the batch, not the errors of the cancel.
+  if (userdata->interrupt_state) {
+    int state = userdata->interrupt_state;
+    userdata->interrupt_state = 0;
+    RB_ALLOCV_END(errors_buffer);
+    rb_jump_tag(state);
+  }
+
   for (i = 0; i < errors_length; i++) {
     tinytds_errordata error = errors[i];
 
@@ -163,7 +209,7 @@ static RETCODE nogvl_dbsqlok(DBPROCESS *client)
   int retcode = FAIL;
   GET_CLIENT_USERDATA(client);
   nogvl_setup(client);
-  retcode = NOGVL_DBCALL(dbsqlok, client);
+  retcode = nogvl_dbcall(dbsqlok, client);
   nogvl_cleanup(client);
   userdata->dbsqlok_sent = 1;
   return retcode;
@@ -173,7 +219,7 @@ static RETCODE nogvl_dbsqlexec(DBPROCESS *client)
 {
   int retcode = FAIL;
   nogvl_setup(client);
-  retcode = NOGVL_DBCALL(dbsqlexec, client);
+  retcode = nogvl_dbcall(dbsqlexec, client);
   nogvl_cleanup(client);
   return retcode;
 }
@@ -182,7 +228,7 @@ static RETCODE nogvl_dbresults(DBPROCESS *client)
 {
   int retcode = FAIL;
   nogvl_setup(client);
-  retcode = NOGVL_DBCALL(dbresults, client);
+  retcode = nogvl_dbcall(dbresults, client);
   nogvl_cleanup(client);
   return retcode;
 }
@@ -191,7 +237,7 @@ static RETCODE nogvl_dbnextrow(DBPROCESS * client)
 {
   int retcode = FAIL;
   nogvl_setup(client);
-  retcode = NOGVL_DBCALL(dbnextrow, client);
+  retcode = nogvl_dbcall(dbnextrow, client);
   nogvl_cleanup(client);
   return retcode;
 }

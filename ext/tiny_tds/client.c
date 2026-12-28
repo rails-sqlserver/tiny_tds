@@ -284,31 +284,58 @@ int tinytds_msg_handler(DBPROCESS *dbproc, DBINT msgno, int msgstate, int severi
   return 0;
 }
 
+static VALUE check_ruby_interrupts(VALUE unused)
+{
+  rb_thread_check_ints();
+  return Qnil;
+}
+
+/*
+Only Ruby knows if an interrupt raises (Thread#kill, Thread#raise, Timeout) or not
+(SIGCHLD, a signal handler that returns), so let it run its interrupts. rb_protect
+keeps an exception from unwinding the FreeTDS frames. nogvl_cleanup() raises it again.
+*/
+void tinytds_run_ruby_interrupts(tinytds_client_userdata *userdata)
+{
+  rb_protect(check_ruby_interrupts, Qnil, &userdata->interrupt_state);
+}
+
+static void *run_ruby_interrupts_with_gvl(void *ptr)
+{
+  tinytds_run_ruby_interrupts((tinytds_client_userdata *)ptr);
+  return NULL;
+}
+
 /*
 Used by dbsetinterrupt -
-This gets called periodically while waiting on a read from the server
-Right now, we only care about cases where a read from the server is
-taking longer than the specified timeout and dbcancel is not working.
-In these cases we decide that we actually want to handle the interrupt
+This gets called while waiting on a read from the server: about once per second, and
+at once when a signal wakes the waiting thread. We care about two cases:
+1. A read from the server is taking longer than the specified timeout and
+   dbcancel is not working.
+2. Ruby has an interrupt for this thread that raises.
 */
 static int check_interrupt(void *ptr)
 {
   GET_CLIENT_USERDATA((DBPROCESS *)ptr);
-  return userdata->timing_out;
+
+  if (userdata->interruptible && !userdata->timing_out && !userdata->interrupt_state) {
+    rb_thread_call_with_gvl(run_ruby_interrupts_with_gvl, userdata);
+  }
+
+  return userdata->timing_out || userdata->interrupt_state;
 }
 
 /*
 Used by dbsetinterrupt -
 This gets called if check_interrupt returns TRUE.
-Right now, this is only used in cases where a read from the server is
-taking longer than the specified timeout and dbcancel is not working.
-Return INT_CANCEL to abort the current command batch.
+Return INT_CANCEL to abort the current command batch. FreeTDS then reports
+SYBETIME, so an interrupt takes the same way out as the timeout.
 */
 static int handle_interrupt(void *ptr)
 {
   GET_CLIENT_USERDATA((DBPROCESS *)ptr);
 
-  if (userdata->timing_out) {
+  if (userdata->timing_out || userdata->interrupt_state) {
     return INT_CANCEL;
   }
 
@@ -322,6 +349,8 @@ static void rb_tinytds_client_reset_userdata(tinytds_client_userdata *userdata)
   userdata->dbsqlok_sent = 0;
   userdata->dbcancel_sent = 0;
   userdata->nonblocking = 0;
+  userdata->interruptible = 0;
+  userdata->interrupt_state = 0;
   // the following is mainly done for consistency since the values are reset accordingly in nogvl_setup/cleanup.
   // the nonblocking_errors array does not need to be freed here. That is done as part of nogvl_cleanup.
   userdata->nonblocking_errors_length = 0;

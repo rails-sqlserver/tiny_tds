@@ -1,6 +1,7 @@
 ## (unreleased)
 
 * Do not call `dbcancel` from the unblock function of `rb_thread_call_without_gvl`. A signal such as `SIGCHLD` no longer cancels the running command batch, which returned an empty result without an error. `Thread#kill`, `Thread#raise` and `Timeout` still cancel it. Fixes #598.
+* Raise an error when a client is used while another call on it waits for the server, for example in a signal handler or in another thread. The SQL of such an `execute` stayed in the command buffer and was sent with the next command batch, and `close` crashed the process.
 
 ## 3.5.0
 

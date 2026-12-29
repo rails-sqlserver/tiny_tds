@@ -384,6 +384,8 @@ SET CONCAT_NULL_YIELDS_NULL ON
 
 `Thread#kill`, `Thread#raise` and `Timeout.timeout` cancel a command that waits for the server, and the client can be used again if the server confirms the cancel. A signal that raises nothing, for example `SIGCHLD` when a child process ends, does not cancel the command.
 
+While a command waits for the server, the same client cannot be used a second time: `execute`, `close` and reading or canceling a result raise a `TinyTds::Error`, also in a signal handler.
+
 ## Thread Safety
 
 TinyTDS must be used with a connection pool for thread safety. If you use ActiveRecord or the [Sequel](https://github.com/jeremyevans/sequel) gem this is done for you. However, if you are using TinyTDS on your own, we recommend using the ConnectionPool gem when using threads:

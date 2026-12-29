@@ -45,7 +45,7 @@ typedef struct {
 } tinytds_client_wrapper;
 
 VALUE rb_tinytds_raise_error(DBPROCESS *dbproc, tinytds_errordata error);
-void tinytds_run_ruby_interrupts(tinytds_client_userdata *userdata);
+void tinytds_require_idle(tinytds_client_userdata *userdata);
 
 // Lib Macros
 

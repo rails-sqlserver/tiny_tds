@@ -93,6 +93,7 @@ typedef struct {
   RETCODE (*dbfunction)(DBPROCESS *);
   DBPROCESS *client;
   RETCODE retcode;
+  int called;
 } nogvl_dbcall_args;
 
 static void *nogvl_dbcall_run(void *ptr)
@@ -106,6 +107,22 @@ static void *nogvl_dbcall_run(void *ptr)
   return ptr;
 }
 
+static VALUE nogvl_dbcall_protected(VALUE ptr)
+{
+  nogvl_dbcall_args *args = (nogvl_dbcall_args *)ptr;
+  GET_CLIENT_USERDATA(args->client);
+
+  // Returns NULL without a call while an interrupt is pending.
+  args->called = rb_thread_call_without_gvl2(nogvl_dbcall_run, args, RUBY_UBF_IO, NULL) != NULL;
+
+  // Also after the call: the interrupt may have come after FreeTDS asked for the last time.
+  if (!userdata->interrupt_state) {
+    rb_thread_check_ints();
+  }
+
+  return Qnil;
+}
+
 /*
 Do not pass dbcancel as the unblock function. Ruby calls it on another thread, but a
 DBPROCESS is not thread-safe, and Ruby calls it for every interrupt, also for one that
@@ -115,22 +132,30 @@ check_interrupt(), which cancels the command batch if the interrupt raises.
 static RETCODE nogvl_dbcall(RETCODE (*dbfunction)(DBPROCESS *), DBPROCESS *client)
 {
   nogvl_dbcall_args args = { .dbfunction = dbfunction, .client = client, .retcode = FAIL };
-  void *called = NULL;
   GET_CLIENT_USERDATA(client);
 
-  // Returns NULL without a call while an interrupt is pending.
-  while (!called && !userdata->interrupt_state) {
-    called = rb_thread_call_without_gvl2(nogvl_dbcall_run, &args, RUBY_UBF_IO, NULL);
+  while (!args.called && !userdata->interrupt_state) {
+    int state = 0;
+    rb_protect(nogvl_dbcall_protected, (VALUE)&args, &state);
 
-    // Also after the call: the interrupt may have come after FreeTDS asked for the last time.
-    if (!userdata->interrupt_state) {
-      tinytds_run_ruby_interrupts(userdata);
+    if (state) {
+      userdata->interrupt_state = state;
     }
+  }
+
+  /*
+  Ruby also checks for interrupts when rb_thread_call_with_gvl() gives the GVL back. An
+  exception at that point skips the FreeTDS frames, so the call has not ended. FreeTDS can
+  neither use nor free the DBPROCESS after that: count the client as closed.
+  */
+  if (userdata->interruptible) {
+    userdata->interruptible = 0;
+    userdata->closed = 1;
   }
 
   // Do not leave results pending.
   if (userdata->interrupt_state) {
-    if (!dbdead(client)) {
+    if (!userdata->closed && !dbdead(client)) {
       dbcancel(client);
     }
 
@@ -143,6 +168,7 @@ static RETCODE nogvl_dbcall(RETCODE (*dbfunction)(DBPROCESS *), DBPROCESS *clien
 static void nogvl_setup(DBPROCESS *client)
 {
   GET_CLIENT_USERDATA(client);
+  tinytds_require_idle(userdata);
   userdata->nonblocking = 1;
   userdata->nonblocking_errors_length = 0;
   userdata->nonblocking_errors = malloc(ERRORS_STACK_INIT_SIZE * sizeof(tinytds_errordata));
@@ -275,8 +301,10 @@ static RETCODE rb_tinytds_result_ok_helper(DBPROCESS *client)
 
 static void rb_tinytds_result_exec_helper(DBPROCESS *client)
 {
-  RETCODE dbsqlok_rc = rb_tinytds_result_ok_helper(client);
+  RETCODE dbsqlok_rc;
   GET_CLIENT_USERDATA(client);
+  tinytds_require_idle(userdata);
+  dbsqlok_rc = rb_tinytds_result_ok_helper(client);
 
   if (dbsqlok_rc == SUCCEED) {
     /*
@@ -592,6 +620,7 @@ static VALUE rb_tinytds_result_each(int argc, VALUE * argv, VALUE self)
   /* Make The Results Or Yield Existing */
   if (NIL_P(rwrap->results)) {
     RETCODE dbsqlok_rc, dbresults_rc;
+    tinytds_require_idle(userdata);
     rwrap->results = rb_ary_new();
     dbsqlok_rc = rb_tinytds_result_ok_helper(rwrap->client);
     dbresults_rc = rb_tinytds_result_dbresults_retcode(self);
@@ -620,6 +649,7 @@ static VALUE rb_tinytds_result_each(int argc, VALUE * argv, VALUE self)
           }
 
           if (first) {
+            tinytds_require_idle(userdata);
             dbcanquery(rwrap->client);
             userdata->dbcancel_sent = 1;
           }
@@ -679,6 +709,7 @@ static VALUE rb_tinytds_result_cancel(VALUE self)
   userdata = (tinytds_client_userdata *)dbgetuserdata(rwrap->client);
 
   if (rwrap->client && !userdata->dbcancel_sent) {
+    tinytds_require_idle(userdata);
     rb_tinytds_result_ok_helper(rwrap->client);
     dbcancel(rwrap->client);
     userdata->dbcancel_sent = 1;

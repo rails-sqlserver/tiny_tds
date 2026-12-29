@@ -25,7 +25,7 @@ static void rb_tinytds_client_free(void *ptr)
     dbloginfree(cwrap->login);
   }
 
-  if (cwrap->client && !cwrap->closed) {
+  if (cwrap->client && !cwrap->closed && !cwrap->userdata->closed) {
     dbclose(cwrap->client);
     cwrap->client = NULL;
     cwrap->closed = 1;
@@ -65,6 +65,21 @@ static const rb_data_type_t tinytds_client_wrapper_type = {
 
 
 // Lib Backend (Helpers)
+
+/*
+While a call runs without the GVL, a signal handler or another thread can use the same
+client. FreeTDS still works with the DBPROCESS then, so raise before anything touches it.
+*/
+void tinytds_require_idle(tinytds_client_userdata *userdata)
+{
+  if (userdata->closed) {
+    rb_raise(cTinyTdsError, "closed connection");
+  }
+
+  if (userdata->nonblocking) {
+    rb_raise(cTinyTdsError, "client is busy with another call");
+  }
+}
 
 static VALUE rb_tinytds_new_error(tinytds_errordata error)
 {
@@ -295,14 +310,9 @@ Only Ruby knows if an interrupt raises (Thread#kill, Thread#raise, Timeout) or n
 (SIGCHLD, a signal handler that returns), so let it run its interrupts. rb_protect
 keeps an exception from unwinding the FreeTDS frames. nogvl_cleanup() raises it again.
 */
-void tinytds_run_ruby_interrupts(tinytds_client_userdata *userdata)
-{
-  rb_protect(check_ruby_interrupts, Qnil, &userdata->interrupt_state);
-}
-
 static void *run_ruby_interrupts_with_gvl(void *ptr)
 {
-  tinytds_run_ruby_interrupts((tinytds_client_userdata *)ptr);
+  rb_protect(check_ruby_interrupts, Qnil, &((tinytds_client_userdata *)ptr)->interrupt_state);
   return NULL;
 }
 
@@ -383,7 +393,8 @@ static VALUE rb_tinytds_close(VALUE self)
 {
   GET_CLIENT_WRAPPER(self);
 
-  if (cwrap->client && !cwrap->closed) {
+  if (cwrap->client && !cwrap->closed && !cwrap->userdata->closed) {
+    tinytds_require_idle(cwrap->userdata);
     dbclose(cwrap->client);
     cwrap->client = NULL;
     cwrap->closed = 1;
@@ -422,6 +433,7 @@ static VALUE rb_tinytds_execute(VALUE self, VALUE sql)
   VALUE result;
 
   GET_CLIENT_WRAPPER(self);
+  tinytds_require_idle(cwrap->userdata);
   rb_tinytds_client_reset_userdata(cwrap->userdata);
   REQUIRE_OPEN_CLIENT(cwrap);
   dbcmd(cwrap->client, StringValueCStr(sql));

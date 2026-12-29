@@ -25,7 +25,7 @@ static void rb_tinytds_client_free(void *ptr)
     dbloginfree(cwrap->login);
   }
 
-  if (cwrap->client && !cwrap->closed) {
+  if (cwrap->client && !cwrap->closed && !cwrap->userdata->closed) {
     dbclose(cwrap->client);
     cwrap->client = NULL;
     cwrap->closed = 1;
@@ -65,6 +65,21 @@ static const rb_data_type_t tinytds_client_wrapper_type = {
 
 
 // Lib Backend (Helpers)
+
+/*
+While a call runs without the GVL, a signal handler or another thread can use the same
+client. FreeTDS still works with the DBPROCESS then, so raise before anything touches it.
+*/
+void tinytds_require_idle(tinytds_client_userdata *userdata)
+{
+  if (userdata->closed) {
+    rb_raise(cTinyTdsError, "closed connection");
+  }
+
+  if (userdata->nonblocking) {
+    rb_raise(cTinyTdsError, "client is busy with another call");
+  }
+}
 
 static VALUE rb_tinytds_new_error(tinytds_errordata error)
 {
@@ -284,31 +299,53 @@ int tinytds_msg_handler(DBPROCESS *dbproc, DBINT msgno, int msgstate, int severi
   return 0;
 }
 
+static VALUE check_ruby_interrupts(VALUE unused)
+{
+  rb_thread_check_ints();
+  return Qnil;
+}
+
+/*
+Only Ruby knows if an interrupt raises (Thread#kill, Thread#raise, Timeout) or not
+(SIGCHLD, a signal handler that returns), so let it run its interrupts. rb_protect
+keeps an exception from unwinding the FreeTDS frames. nogvl_cleanup() raises it again.
+*/
+static void *run_ruby_interrupts_with_gvl(void *ptr)
+{
+  rb_protect(check_ruby_interrupts, Qnil, &((tinytds_client_userdata *)ptr)->interrupt_state);
+  return NULL;
+}
+
 /*
 Used by dbsetinterrupt -
-This gets called periodically while waiting on a read from the server
-Right now, we only care about cases where a read from the server is
-taking longer than the specified timeout and dbcancel is not working.
-In these cases we decide that we actually want to handle the interrupt
+This gets called while waiting on a read from the server: about once per second, and
+at once when a signal wakes the waiting thread. We care about two cases:
+1. A read from the server is taking longer than the specified timeout and
+   dbcancel is not working.
+2. Ruby has an interrupt for this thread that raises.
 */
 static int check_interrupt(void *ptr)
 {
   GET_CLIENT_USERDATA((DBPROCESS *)ptr);
-  return userdata->timing_out;
+
+  if (userdata->interruptible && !userdata->timing_out && !userdata->interrupt_state) {
+    rb_thread_call_with_gvl(run_ruby_interrupts_with_gvl, userdata);
+  }
+
+  return userdata->timing_out || userdata->interrupt_state;
 }
 
 /*
 Used by dbsetinterrupt -
 This gets called if check_interrupt returns TRUE.
-Right now, this is only used in cases where a read from the server is
-taking longer than the specified timeout and dbcancel is not working.
-Return INT_CANCEL to abort the current command batch.
+Return INT_CANCEL to abort the current command batch. FreeTDS then reports
+SYBETIME, so an interrupt takes the same way out as the timeout.
 */
 static int handle_interrupt(void *ptr)
 {
   GET_CLIENT_USERDATA((DBPROCESS *)ptr);
 
-  if (userdata->timing_out) {
+  if (userdata->timing_out || userdata->interrupt_state) {
     return INT_CANCEL;
   }
 
@@ -322,6 +359,8 @@ static void rb_tinytds_client_reset_userdata(tinytds_client_userdata *userdata)
   userdata->dbsqlok_sent = 0;
   userdata->dbcancel_sent = 0;
   userdata->nonblocking = 0;
+  userdata->interruptible = 0;
+  userdata->interrupt_state = 0;
   // the following is mainly done for consistency since the values are reset accordingly in nogvl_setup/cleanup.
   // the nonblocking_errors array does not need to be freed here. That is done as part of nogvl_cleanup.
   userdata->nonblocking_errors_length = 0;
@@ -354,7 +393,8 @@ static VALUE rb_tinytds_close(VALUE self)
 {
   GET_CLIENT_WRAPPER(self);
 
-  if (cwrap->client && !cwrap->closed) {
+  if (cwrap->client && !cwrap->closed && !cwrap->userdata->closed) {
+    tinytds_require_idle(cwrap->userdata);
     dbclose(cwrap->client);
     cwrap->client = NULL;
     cwrap->closed = 1;
@@ -393,6 +433,7 @@ static VALUE rb_tinytds_execute(VALUE self, VALUE sql)
   VALUE result;
 
   GET_CLIENT_WRAPPER(self);
+  tinytds_require_idle(cwrap->userdata);
   rb_tinytds_client_reset_userdata(cwrap->userdata);
   REQUIRE_OPEN_CLIENT(cwrap);
   dbcmd(cwrap->client, StringValueCStr(sql));

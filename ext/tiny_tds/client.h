@@ -25,6 +25,8 @@ typedef struct {
   RETCODE dbsqlok_retcode;
   short int dbcancel_sent;
   short int nonblocking;
+  short int interruptible;
+  int interrupt_state;
   short int nonblocking_errors_length;
   short int nonblocking_errors_size;
   tinytds_errordata *nonblocking_errors;
@@ -43,6 +45,7 @@ typedef struct {
 } tinytds_client_wrapper;
 
 VALUE rb_tinytds_raise_error(DBPROCESS *dbproc, tinytds_errordata error);
+void tinytds_require_idle(tinytds_client_userdata *userdata);
 
 // Lib Macros
 

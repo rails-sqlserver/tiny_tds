@@ -1,5 +1,6 @@
 require "test_helper"
 require "benchmark"
+require "timeout"
 
 class ThreadTest < TinyTds::TestCase
   describe "Threaded SELECT queries" do
@@ -76,6 +77,149 @@ class ThreadTest < TinyTds::TestCase
       timer_thread.join
 
       assert exception
+    end
+  end
+
+  describe "Interrupts while waiting for the server" do
+    before do
+      skip if sqlserver_azure?
+      @client = new_connection
+    end
+
+    it "should not cancel when a child process ends" do
+      child = Process.detach(Process.spawn(RbConfig.ruby, "--disable-gems", "-e", "sleep 0.3"))
+      rows = @client.execute("waitfor delay '00:00:02'; select 42 as [n]").each
+      assert_equal [{"n" => 42}], rows
+      child.join
+    end
+
+    it "should not cancel for a raise that is held back" do
+      rows = nil
+      thread = Thread.new do
+        Thread.current.report_on_exception = false
+        Thread.handle_interrupt(RuntimeError => :never) do
+          rows = @client.execute("waitfor delay '00:00:02'; select 42 as [n]").each
+        end
+      end
+      sleep 0.3
+      thread.raise("held back")
+
+      assert_raises(RuntimeError) { thread.join }
+      assert_equal [{"n" => 42}], rows
+    end
+
+    it "should cancel on Thread#kill" do
+      thread = Thread.new { @client.execute("waitfor delay '00:00:06'").do }
+      sleep 0.3
+      thread.kill
+
+      assert thread.join(3), "the killed thread still waits for the server"
+      assert_client_works(@client)
+    end
+
+    it "should cancel on Timeout" do
+      assert_raises(Timeout::Error) do
+        Timeout.timeout(0.3) { @client.execute("waitfor delay '00:00:06'").do }
+      end
+      assert_client_works(@client)
+    end
+
+    it "should not raise the outer of two timeouts after its block" do
+      inner = Timeout.timeout(0.5) do
+        Timeout.timeout(0.3) { @client.execute("waitfor delay '00:00:03'").do }
+      rescue Timeout::Error
+        :inner
+      end
+
+      assert_equal :inner, inner
+      @client.execute("waitfor delay '00:00:01'").do
+      assert_client_works(@client)
+    end
+
+    it "should leave no results pending when the answer comes before the cancel" do
+      assert_raises(Timeout::Error) do
+        Timeout.timeout(0.2) { @client.execute("waitfor delay '00:00:00.500'; select 42 as [n]").each }
+      end
+      assert_client_works(@client)
+    end
+  end
+
+  describe "Using a client that already waits for the server" do
+    before do
+      skip if sqlserver_azure?
+      @client = new_connection
+    end
+
+    it "should raise in a signal handler and not send its SQL later" do
+      skip if ruby_windows?
+      @client.execute("create table #busy (n int)").do
+      error = nil
+      with_signal_handler(-> {
+        begin
+          @client.execute("insert into #busy values (1)").do
+        rescue TinyTds::Error => e
+          error = e
+        end
+      }) do
+        rows = @client.execute("waitfor delay '00:00:01'; select 42 as [n]").each
+        assert_equal [{"n" => 42}], rows
+      end
+
+      assert_equal [{"n" => 0}], @client.execute(" select count(*) as [n] from #busy").each
+      assert_match(/busy/, error&.message)
+    end
+
+    it "should raise in another thread and not disturb the waiting call" do
+      result = @client.execute("waitfor delay '00:00:01'; select 42 as [n]")
+      waiting = Thread.new { result.each }
+      sleep 0.3
+
+      [
+        -> { @client.execute("select 1 as [n]") },
+        -> { @client.close },
+        -> { result.cancel },
+        -> { result.fields },
+        -> { result.do },
+        -> { result.insert }
+      ].each do |use|
+        error = assert_raises(TinyTds::Error) { use.call }
+        assert_match(/busy/, error.message)
+      end
+
+      assert_equal [{"n" => 42}], waiting.value
+      assert_client_works(@client)
+    end
+
+    it "should not stay busy when the waiting call ends early" do
+      assert_raises(TinyTds::Error) { @client.execute("waitfor delay '00:00:00.200'; raiserror('early', 16, 1)").do }
+      assert_client_works(@client)
+
+      assert_raises(Timeout::Error) { Timeout.timeout(0.2) { @client.execute("waitfor delay '00:00:06'").do } }
+      assert_client_works(@client)
+
+      thread = Thread.new { @client.execute("waitfor delay '00:00:06'").do }
+      sleep 0.2
+      thread.kill.join
+      assert_client_works(@client)
+
+      skip if ruby_windows?
+      thrown = catch(:early) do
+        with_signal_handler(-> { throw :early, :thrown }) { @client.execute("waitfor delay '00:00:06'").do }
+      end
+      assert_equal :thrown, thrown
+      assert_client_works(@client)
+    end
+
+    def with_signal_handler(handler)
+      previous = Signal.trap("USR1") { handler.call }
+      sender = Thread.new do
+        sleep 0.3
+        Process.kill("USR1", Process.pid)
+      end
+      yield
+    ensure
+      sender.join
+      Signal.trap("USR1", previous || "DEFAULT")
     end
   end
 end
